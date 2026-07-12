@@ -286,6 +286,23 @@ def render(stages: list[Stage], log_dir: Path, level: int) -> None:
 
     print('GATE: ALL GREEN' if all_ok else 'GATE: FAILURES')
 
+    # Machine-readable summary → <repo>/.gate-last.json, so the orchestrator (or a jailed run's
+    # daemon) can INSPECT the most recent gate result instead of re-running it. Best-effort: wrapped
+    # so a write failure can never change the gate outcome.
+    try:
+        import json as _json
+        from datetime import datetime as _dt
+        (REPO / '.gate-last.json').write_text(_json.dumps({
+            'timestamp': _dt.now().isoformat(timespec='seconds'),
+            'green': all_ok,
+            'backend': {'passed': sum(s.ok for s in backend), 'total': len(backend)} if backend else None,
+            'playwright': pw.detail if (pw and pw.detail) else None,
+            'failures': [f'{s.name}: {t}' for s in failed_stages for t in (s.failures or [s.name])],
+            'stages': {s.name: s.ok for s in stages},
+        }, indent=2) + '\n')
+    except Exception:
+        pass
+
 
 # ── main ─────────────────────────────────────────────────────────────────────
 
