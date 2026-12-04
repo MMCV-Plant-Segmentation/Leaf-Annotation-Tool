@@ -13,9 +13,9 @@ needed (works even on a host you don't own, as long as you're in app_group).
 Config: sectioned, versioned app.config.toml (create/upgrade via create-config / migrate-config).
 deploy_lib.resolve()
 flattens each service's slice; secrets never leave the resolved config file (which the
-prod path writes to an ephemeral /tmp dir and hands to compose as an `app-config` secret,
-mounted read-only at /run/secrets/app-config — never via env, which leaks through
-`docker inspect`).
+prod path saves under the state dir — deploy_lib.saved_config_path, so it survives a reboot —
+and hands to compose as an `app-config` secret, mounted read-only at /run/secrets/app-config —
+never via env, which leaks through `docker inspect`). `stop prod` removes the saved file.
 
   ./deploy.py create-config                    # wizard: asks deployment kind (dev/test/prod) first
   ./deploy.py create-config --kind test --yes  # non-interactive (flags + defaults, no prompts)
@@ -121,7 +121,9 @@ def identity(master):
 
 
 def compose_project_name(master):
-    return (master.get("deploy") or {}).get("compose_project_name", "leaf-annotation-tool")
+    """[deploy].compose_project_name or the default (deploy_lib owns both). base_compose_env
+    lets an operator's $COMPOSE_PROJECT_NAME win, exactly as deploy_lib.saved_config_path does."""
+    return deploy_lib.compose_project_name(master)
 
 
 def base_compose_env(master, root=ROOT):
@@ -199,7 +201,7 @@ def _ensure_prod_volume(penv, name):
 
     Idempotent + non-destructive: only acts when the volume does NOT already exist. On an
     existing volume (not first boot) this is a no-op — never wipe, never blanket re-chown."""
-    project = penv.get("COMPOSE_PROJECT_NAME", "leaf-annotation-tool")
+    project = penv.get("COMPOSE_PROJECT_NAME", deploy_lib.DEFAULT_COMPOSE_PROJECT)
     vol = f"{project}_{name}"
     if subprocess.run(["docker", "volume", "inspect", vol], capture_output=True).returncode == 0:
         return  # already exists — not first boot; never touch (no wipe, no re-chown)
@@ -212,11 +214,46 @@ def _ensure_prod_volume(penv, name):
         "chown", "-R", f"{penv['PUID']}:{penv['PGID']}", "/data"])
 
 
+def _saved_config_path(master):
+    """deploy_lib.saved_config_path against the real environment, warning (never failing) if
+    it lands on a network filesystem — a secret on NFS is readable by other hosts' root, and
+    an unavailable mount at boot would leave prod stopped just like the old /tmp bug."""
+    path = deploy_lib.saved_config_path(master, dict(os.environ))
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    fstype = deploy_lib.network_fs_type(probe)
+    if fstype:
+        print(f"deploy.py: WARNING — the prod state dir {path.parent} is on a network filesystem "
+              f"({fstype}). Prefer local disk: set [deploy].state_dir in app.config.toml.",
+              file=sys.stderr)
+    return path
+
+
+def _apply_admin_password(penv, compose_files, admin_password):
+    """--admin-password applies to THIS start only. The saved config never holds it (every boot
+    would re-apply it and log the admin out), so instead a one-off container of the app image
+    runs the normal startup + admin sync with the password on STDIN — not env/argv (`docker
+    inspect`/`ps` leak those), not a file (nothing to clean up, nothing left on a failure) —
+    then exits. The app service is stopped first so the one-off is the DB's only writer; the
+    `up` that follows starts it again with no password. A failure aborts the deploy loudly."""
+    base = ["docker", "compose", *compose_files]
+    sh(base + ["stop", "app"], cwd=str(ROOT), env=penv)
+    try:
+        sh(base + ["run", "--rm", "--no-deps", "-T", "app", "sh", "-c",
+                   "umask 002 && exec /app/.venv/bin/python /app/container_entry.py "
+                   "--apply-admin-password-from-stdin"],
+           cwd=str(ROOT), env=penv, input=admin_password + "\n", text=True)
+    except subprocess.CalledProcessError as e:
+        die(f"setting the admin password failed (exit {e.returncode}) — prod was NOT started. "
+            f"See the output above; nothing with the password was written to disk.")
+
+
 def start_prod(master, with_backup, branch, admin_password=None):
-    """Build image + write resolved app config to an ephemeral /tmp secret file + compose up.
-    The container reads its config from the mounted /run/secrets/app-config, not from env."""
+    """Build image + write the resolved app config to the stable saved-config file + compose up.
+    The container reads its config from the mounted /run/secrets/app-config, not from env.
+    The saved file outlives a reboot so `restart: unless-stopped` can bring prod back."""
     resolved = deploy_lib.resolve(master, "prod")
-    _inject_admin_password(resolved, admin_password)
     resolved_app = resolved["app"]
     # Required-ness validated AFTER resolve. secret_key is mandatory for the app to boot;
     # fail here with a clear message rather than letting the container crash-loop.
@@ -231,25 +268,26 @@ def start_prod(master, with_backup, branch, admin_password=None):
     finally:
         cleanup_worktree(worktree)
 
-    # Write the resolved app slice to an ephemeral /tmp file (0600 in a 0700 dir). Compose
-    # mounts this as the `app-config` secret at /run/secrets/app-config inside the container;
+    # Write the resolved app slice (no admin_password) to the STABLE saved-config file (0600 in
+    # 0700 dirs under the state root, NOT /tmp: compose bind-mounts it as the `app-config`
+    # secret, and Docker re-mounts that same source path when it restarts prod after a reboot).
     # container_entry.py reads it back via deploy_lib.launch_from_config_file. Secrets never
     # touch the container's env (docker inspect would leak them) or the CLI (ps would).
-    tmpdir = deploy_lib.make_ephemeral_config_dir()
-    app_config_file = tmpdir / "app-config.toml"
-    deploy_lib.write_service_config(resolved_app, app_config_file)
+    app_config_file = _saved_config_path(master)
+    deploy_lib.write_saved_config(resolved_app, app_config_file)
 
     penv = prod_compose_env(master, app_config_file, resolved_app)
     _ensure_prod_volume(penv, "leaf-data")
 
-    up = ["docker", "compose", "-f", "compose.yaml"]
+    files = ["-f", "compose.yaml"]
     if with_backup:
-        up += ["-f", "compose.backup.yaml"]
+        files += ["-f", "compose.backup.yaml"]
         _ensure_prod_volume(penv, "lsyncd-status")
-    up += ["up", "-d"]
-    sh(up, cwd=str(ROOT), env=penv)
+    if admin_password:
+        _apply_admin_password(penv, files, admin_password)
+    sh(["docker", "compose", *files, "up", "-d"], cwd=str(ROOT), env=penv)
     print(f"prod up (version {version}). backup: {'on' if with_backup else 'off'}.")
-    print(f"  app-config secret: {app_config_file}  (0600, ephemeral)")
+    print(f"  app-config secret: {app_config_file}  (0600; survives reboots; removed by `stop prod`)")
 
 
 def start_dev(master, admin_password=None):
@@ -435,6 +473,11 @@ def stop(master, target):
         e.setdefault("PGID", str(os.getgid()))
         sh(["docker", "compose", "-f", "compose.yaml", "-f", "compose.backup.yaml",
             "down", "--remove-orphans"], cwd=str(ROOT), env=e)
+        # Prod is deliberately down: drop its saved config (and the secret_key in it) so a
+        # stopped deployment leaves no secret behind. The next `start prod` rewrites it.
+        saved = deploy_lib.saved_config_path(master, dict(os.environ))
+        saved.unlink(missing_ok=True)
+        print(f"removed saved prod config {saved}")
     else:
         # STOP ≠ DESTROY: only remove the (--rm) container; the data volume PERSISTS so a
         # later `start test --data-mode keep` resumes the same data. Wiping the test volume is
@@ -494,7 +537,10 @@ def create_config(args):
         if not group:
             die("app_group is required for a prod deployment (pass --app-group in non-interactive mode)")
         master["deploy"] = {"app_group": group,
-                            "compose_project_name": pre_deploy.get("compose_project_name", "leaf-annotation-tool")}
+                            "compose_project_name": pre_deploy.get("compose_project_name",
+                                                                   deploy_lib.DEFAULT_COMPOSE_PROJECT)}
+        if pre_deploy.get("state_dir"):  # optional; never written by default, but kept on a re-run
+            master["deploy"]["state_dir"] = pre_deploy["state_dir"]
     # backup_dir is relevant to test (restore) + prod (sidecars/restore); dev never uses it.
     # t70: the [default] convention means Enter keeps the shown path — so to DISABLE backups the
     # user types 'none' (an empty Enter with no default also means none).

@@ -17,9 +17,12 @@ Two responsibilities:
       by container_entry.py; the mounted compose secret at /run/secrets/app-config is that file.
 
 Secrets never touch env or the CLI (both leak via `docker inspect`/`ps`) — they ride inside the
-resolved config file, mounted as a compose secret. deploy.py's prod path writes each service's
-resolved slice into an ephemeral /tmp dir (mktemp -d, chmod 0700), points the compose
-`secrets: file:` at it, and lets Compose mount it read-only at /run/secrets/<name>.
+resolved config file, mounted as a compose secret. deploy.py's prod path writes the resolved app
+slice to a STABLE per-user, per-project file (saved_config_path: 0600 in 0700 dirs under the
+state root), points the compose `secrets: file:` at it, and lets Compose mount it read-only at
+/run/secrets/<name>. It must outlive a host reboot: `restart: unless-stopped` re-mounts the same
+source path at boot, and a vanished source (the old /tmp location) leaves the container stopped.
+The saved file never holds admin_password (see write_saved_config).
 """
 from __future__ import annotations
 
@@ -42,7 +45,7 @@ CURRENT_CONFIG_VERSION = 1
 # [app] (that's where most app values live). `admin_password` is DROPPED on migration — it's
 # CLI-only now (`--admin-password`), never persisted in the config file.
 _BACKUP_KEYS = {'backup_dir'}
-_DEPLOY_KEYS = {'app_group', 'compose_project_name'}
+_DEPLOY_KEYS = {'app_group', 'compose_project_name', 'state_dir'}
 _DROP_KEYS = {'admin_password'}
 _SECTIONS = ('app', 'backup', 'deploy', 'dev')
 
@@ -159,7 +162,7 @@ def resolve(master: dict[str, Any], mode: str) -> dict[str, dict[str, Any]]:
         [app]      data_dir, host, port, secret_key, backup_status_url
         [backup]   backup_dir                 (shared: also folded into [app].backup_dir for
                                                the admin panel's display)
-        [deploy]   app_group, compose_project_name
+        [deploy]   app_group, compose_project_name, state_dir (optional; see state_root)
         [dev]      dev-only overrides for the app slice (typically host = "127.0.0.1")
 
     `admin_password` is NOT a schema key — it is supplied per-run via deploy.py's
@@ -245,6 +248,11 @@ def write_service_config(config_dict: dict[str, Any], dest: Path) -> None:
     reads it back via launch_from_config_file."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(_service_config_text(config_dict))
+    os.chmod(dest, 0o600)
+
+
+def _service_config_text(config_dict: dict[str, Any]) -> str:
     lines = [
         '# Resolved app-service config — written by deploy.py, mounted as the `app-config`',
         '# compose secret. Contains secrets inline; NEVER commit or copy off the host.',
@@ -254,8 +262,7 @@ def write_service_config(config_dict: dict[str, Any], dest: Path) -> None:
         if value is None:
             continue
         lines.append(f'{key} = {_toml_literal(value)}')
-    dest.write_text('\n'.join(lines) + '\n')
-    os.chmod(dest, 0o600)
+    return '\n'.join(lines) + '\n'
 
 
 def make_ephemeral_config_dir() -> Path:
@@ -266,7 +273,130 @@ def make_ephemeral_config_dir() -> Path:
     return tmpdir
 
 
+# ── Prod's saved config (stable across host reboots) ──────────────────────────
+
+# The compose project when neither $COMPOSE_PROJECT_NAME nor [deploy].compose_project_name says
+# otherwise. ONE definition: deploy.py's compose env, volume names and create-config all use it.
+DEFAULT_COMPOSE_PROJECT = 'leaf-annotation-tool'
+
+_NETWORK_FS_TYPES = ('nfs', 'nfs4', 'cifs', 'smb3', 'smbfs', 'afs', 'ceph', 'glusterfs', 'lustre')
+
+
+def compose_project_name(master: dict[str, Any], environ: dict[str, str] | None = None) -> str:
+    """$COMPOSE_PROJECT_NAME (if given in `environ`) > [deploy].compose_project_name > default.
+    Mirrors docker compose's own precedence, so the saved-config path and the running project agree."""
+    if environ and environ.get('COMPOSE_PROJECT_NAME'):
+        return environ['COMPOSE_PROJECT_NAME']
+    return (master.get('deploy') or {}).get('compose_project_name') or DEFAULT_COMPOSE_PROJECT
+
+
+def state_root(master: dict[str, Any], environ: dict[str, str]) -> Path:
+    """Where deploy.py keeps per-deployment state that must survive a reboot (NOT /tmp):
+    [deploy].state_dir if set, else $XDG_STATE_HOME/leaf-annotation, else
+    $HOME/.local/state/leaf-annotation. Derived only from `master` + the given `environ`, so
+    nothing user- or host-specific is baked in and tests can pass a fake environment."""
+    configured = (master.get('deploy') or {}).get('state_dir')
+    if configured:
+        if not Path(configured).is_absolute():
+            raise ValueError(f'[deploy].state_dir must be an absolute path, got {configured!r}')
+        return Path(configured)
+    if environ.get('XDG_STATE_HOME'):
+        return Path(environ['XDG_STATE_HOME']) / 'leaf-annotation'
+    if not environ.get('HOME'):
+        raise ValueError('cannot place the prod state dir: neither $XDG_STATE_HOME nor $HOME is set '
+                         '(set [deploy].state_dir in app.config.toml)')
+    return Path(environ['HOME']) / '.local' / 'state' / 'leaf-annotation'
+
+
+def saved_config_path(master: dict[str, Any], environ: dict[str, str]) -> Path:
+    """<state_root>/<compose project>/prod/app-config.toml — per user (via the state root) and
+    per compose project, so two deployments on one host never share (or delete) one file."""
+    return state_root(master, environ) / compose_project_name(master, environ) / 'prod' / 'app-config.toml'
+
+
+def write_saved_config(resolved_app: dict[str, Any], path: Path) -> None:
+    """Atomically write prod's resolved app slice to `path` (0600; missing parents made 0700).
+
+    admin_password is ALWAYS dropped: the app re-applies a given password on every boot (and
+    bumps session_epoch, logging the admin out), so persisting it would make every container
+    restart reset the admin. deploy.py applies --admin-password once, out of band.
+    Atomic (temp file in the same dir + rename) so a crash never leaves a half-written secret
+    that the next boot would mount."""
+    path = Path(path)
+    _mkdirs_private(path.parent)
+    cfg = {k: v for k, v in resolved_app.items() if k != 'admin_password'}
+    fd, tmp = tempfile.mkstemp(prefix='.app-config-', suffix='.tmp', dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w') as fh:
+            fh.write(_service_config_text(cfg))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _mkdirs_private(d: Path) -> None:
+    """mkdir -p, creating each MISSING level 0700 (existing dirs, e.g. $HOME, are left alone)."""
+    missing = []
+    while not d.exists():
+        missing.append(d)
+        d = d.parent
+    for m in reversed(missing):
+        m.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(m, 0o700)  # mkdir's mode is masked by the umask
+
+
+def network_fs_type(path: Path, mounts_file: Path = Path('/proc/mounts')) -> str | None:
+    """The filesystem type of `path` if it is a network filesystem (nfs/cifs/…), else None.
+    Best-effort: the longest mount point in /proc/mounts containing `path` wins; anything
+    unreadable/unparseable returns None (callers only warn)."""
+    try:
+        lines = Path(mounts_file).read_text().splitlines()
+    except OSError:
+        return None
+    p = Path(os.path.abspath(path))
+    best, best_type = None, None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mnt = Path(parts[1].replace('\\040', ' '))
+        if (p == mnt or mnt in p.parents) and (best is None or len(str(mnt)) > len(str(best))):
+            best, best_type = mnt, parts[2]
+    if best_type and best_type.split('.')[0] in _NETWORK_FS_TYPES:
+        return best_type
+    return None
+
+
 # ── Container-side entry (thin wrapper around webapp.run) ─────────────────────
+
+def _load_config_file(path: Path) -> dict[str, Any]:
+    with Path(path).open('rb') as fh:
+        return tomllib.load(fh)
+
+
+def apply_admin_password_once(path: Path, admin_password: str) -> int:
+    """One-shot (container-side): run the app's normal startup — schema upgrade + admin sync —
+    with `admin_password` against the config at `path`, then EXIT without serving.
+
+    This is how `deploy.py start prod --admin-password` sets the admin exactly once: the
+    password reaches this process on stdin (never env/argv, never a file), and the long-running
+    container's saved config has no password, so its restarts never touch the admin again."""
+    if not admin_password:
+        raise ValueError('apply_admin_password_once: empty admin password')
+    cfg_dict = _load_config_file(path)
+    cfg_dict['admin_password'] = admin_password
+    cfg = build_appconfig(cfg_dict)
+    from webapp.app import create_app
+    create_app(cfg)
+    return 0
+
 
 def launch_from_config_file(path: Path) -> int:
     """Read the flat resolved config file at `path` → AppConfig → webapp.run(cfg).
@@ -275,9 +405,6 @@ def launch_from_config_file(path: Path) -> int:
     mounted at /run/secrets/app-config; it contains no sections and no env — just the flat
     per-service slice `resolve()` produced host-side. This is the ONE place the container
     reads its config from."""
-    path = Path(path)
-    with path.open('rb') as fh:
-        cfg_dict = tomllib.load(fh)
-    cfg = build_appconfig(cfg_dict)
+    cfg = build_appconfig(_load_config_file(path))
     from webapp.wsgi import run
     return run(cfg)

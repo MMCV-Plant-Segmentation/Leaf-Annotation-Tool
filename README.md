@@ -47,6 +47,7 @@ backup_dir = "/path/to/backup"   # one source of truth for the backup path
 [deploy]                    # never seen by the app
 app_group = "your-group"    # shared Unix group prod runs as (not used by dev/test)
 compose_project_name = "leaf-annotation-tool"
+# state_dir = "/srv/leaf-state"   # optional: where prod's saved config lives (default ~/.local/state)
 
 [dev]                       # dev-only overrides for [app]
 host = "127.0.0.1"
@@ -124,6 +125,12 @@ env block, no secrets on the command line. **A first deployment must set the adm
 `./deploy.py prod --admin-password '…'` — it creates the `admin` user (and would overwrite an
 existing one, so omit it on later restarts/restores to leave the admin alone). Open
 `http://<host>:<port>`, log in as **`admin`**, then use the **Admin** panel to invite collaborators.
+
+Prod **survives host reboots** (Docker's `restart: unless-stopped` brings it back): the resolved
+config is saved at `~/.local/state/leaf-annotation/<compose project>/prod/app-config.toml` (or under
+`$XDG_STATE_HOME`; override the root with `[deploy].state_dir`), mode 0600, and `stop prod` removes
+it. It never holds the admin password — `--admin-password` is applied once, by a one-off container,
+before the app starts, so later restarts leave the admin alone.
 
 > Backup is opt-in (`--with-backup`); without it the app runs alone and data still persists in the
 > `leaf-data` Docker volume. Only **one** host should back up to a given `backup_dir`.
