@@ -1,14 +1,16 @@
 """Prod backups are ON by default once a backup folder is configured; never required.
 
 Contract (deploy layer):
-  deploy_lib.backup_plan(master, no_backup) -> (enabled: bool, message: str)
-      no [backup].backup_dir           -> (False, message saying backups are OFF)
-      backup_dir set, no_backup False  -> (True, ...)
-      backup_dir set, no_backup True   -> (False, message naming --no-backup)
-  CLI: `start prod --no-backup` is the only backup flag. `--with-backup` is gone and fails loudly,
-       pointing at --no-backup. `restore` and `start test` take `--as-of <when>`. `backups` lists
-       restore points (snapshots newest first).
-  deploy.start_prod(master, no_backup, branch, admin_password=None):
+  deploy_lib.backup_plan(master, with_backup) -> (enabled: bool, message: str)
+      with_backup: None (flag absent) | True (--with-backup / --with-backup=yes) | False (=no)
+      no backup_dir, None              -> (False, message saying backups are OFF)
+      no backup_dir, True              -> ValueError (explicitly asked for, nothing to back up to)
+      backup_dir set, None or True     -> (True, ...)
+      backup_dir set, False            -> (False, message naming --with-backup=no)
+  CLI (Christian, 2026-12-04): `start prod --with-backup[=yes|no]`; bare --with-backup means yes; the
+       default (absent) is yes whenever a backup folder is configured. There is no --no-backup.
+       `restore` and `start test` take `--as-of <when>`. `backups` lists restore points.
+  deploy.start_prod(master, with_backup, branch, admin_password=None):
       composes compose.backup.yaml iff backups are enabled; prints the plan's message; a configured
       but missing/unreachable backup folder still starts (with the sidecars) and warns loudly.
   deploy.restore(master, as_of=None): with as_of, restores the snapshot ops/snapshots.pick() chooses.
@@ -47,14 +49,22 @@ def _master(backup_dir=None):
 # ── the decision ──────────────────────────────────────────────────────────────
 
 def test_backup_plan():
-    on, msg = d.backup_plan(_master(), no_backup=False)
+    on, msg = d.backup_plan(_master(), with_backup=None)
     assert on is False and 'OFF' in msg, msg
-    on, msg = d.backup_plan(_master('/srv/bk'), no_backup=False)
+    on, msg = d.backup_plan(_master('/srv/bk'), with_backup=None)
     assert on is True, msg
-    on, msg = d.backup_plan(_master('/srv/bk'), no_backup=True)
-    assert on is False and '--no-backup' in msg, msg
-    on, msg = d.backup_plan(_master(), no_backup=True)
+    on, msg = d.backup_plan(_master('/srv/bk'), with_backup=True)
+    assert on is True, msg
+    on, msg = d.backup_plan(_master('/srv/bk'), with_backup=False)
+    assert on is False and '--with-backup=no' in msg, msg
+    on, msg = d.backup_plan(_master(), with_backup=False)
     assert on is False
+    try:
+        d.backup_plan(_master(), with_backup=True)
+    except ValueError as e:
+        assert 'backup_dir' in str(e), e
+    else:
+        raise AssertionError('--with-backup=yes with no backup folder must fail loudly')
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -87,25 +97,26 @@ def _run_main(argv, master=None, **stubs):
     return exit_msg, out.getvalue(), err.getvalue()
 
 
-def test_with_backup_is_gone_and_says_so():
+def test_with_backup_values_reach_start_prod():
+    got = []
+
+    def fake(master, with_backup, branch, admin_password=None):
+        got.append(with_backup)
+    for argv, want in ((['start', 'prod'], None),
+                       (['start', 'prod', '--with-backup'], True),
+                       (['start', 'prod', '--with-backup=yes'], True),
+                       (['start', 'prod', '--with-backup=no'], False)):
+        got.clear()
+        msg, out, err = _run_main(argv, start_prod=fake)
+        assert msg is None and got == [want], (argv, got, msg, err)
+
+
+def test_bad_backup_flags_fail_loudly():
     def boom(*a, **k):
         raise AssertionError('must not start anything')
-    msg, out, err = _run_main(['start', 'prod', '--with-backup'], start_prod=boom)
-    text = (msg or '') + out + err
-    assert msg is not None, 'must exit non-zero'
-    assert '--no-backup' in text, f'point at the replacement: {text!r}'
-
-
-def test_no_backup_flag_reaches_start_prod():
-    got = {}
-
-    def fake(master, no_backup, branch, admin_password=None):
-        got.update(no_backup=no_backup)
-    _run_main(['start', 'prod', '--no-backup'], start_prod=fake)
-    assert got == {'no_backup': True}, got
-    got.clear()
-    _run_main(['start', 'prod'], start_prod=fake)
-    assert got == {'no_backup': False}, got
+    for argv in (['start', 'prod', '--with-backup=maybe'], ['start', 'prod', '--no-backup']):
+        msg, out, err = _run_main(argv, start_prod=boom)
+        assert msg is not None, f'{argv} must exit non-zero'
 
 
 def test_as_of_reaches_restore_and_test_restore():
@@ -168,10 +179,10 @@ def _up_uses_backup(rec):
     return 'compose.backup.yaml' in ups[-1]
 
 
-def _start(master, no_backup):
+def _start(master, with_backup):
     err, out = io.StringIO(), io.StringIO()
     with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
-        deploy.start_prod(master, no_backup=no_backup, branch=None)
+        deploy.start_prod(master, with_backup=with_backup, branch=None)
     return out.getvalue() + err.getvalue()
 
 
@@ -180,24 +191,36 @@ def test_start_prod_defaults_on_when_configured():
         bk = Path(t) / 'backup'
         bk.mkdir()
         with _stubbed(t) as rec:
-            _start(_master(bk), no_backup=False)
+            _start(_master(bk), with_backup=None)
             assert _up_uses_backup(rec), 'configured backup folder -> sidecars on by default'
 
 
-def test_start_prod_no_backup_opts_out():
+def test_start_prod_with_backup_no_opts_out():
     with tempfile.TemporaryDirectory() as t:
         bk = Path(t) / 'backup'
         bk.mkdir()
         with _stubbed(t) as rec:
-            text = _start(_master(bk), no_backup=True)
+            text = _start(_master(bk), with_backup=False)
             assert not _up_uses_backup(rec)
-            assert '--no-backup' in text, text
+            assert '--with-backup=no' in text, text
+
+
+def test_start_prod_with_backup_yes_but_no_folder_refuses():
+    with tempfile.TemporaryDirectory() as t:
+        with _stubbed(t) as rec:
+            try:
+                _start(_master(), with_backup=True)
+            except SystemExit as e:
+                assert e.code not in (None, 0)
+            else:
+                raise AssertionError('explicit --with-backup with no backup folder must fail')
+            assert not [c for c in rec.calls if 'up' in c], 'nothing started'
 
 
 def test_start_prod_without_backup_folder_still_starts_and_warns():
     with tempfile.TemporaryDirectory() as t:
         with _stubbed(t) as rec:
-            text = _start(_master(), no_backup=False)
+            text = _start(_master(), with_backup=None)
             assert not _up_uses_backup(rec), 'no backup folder configured -> no sidecars'
             assert 'OFF' in text, f'loud "backups are OFF": {text!r}'
 
@@ -206,7 +229,7 @@ def test_start_prod_with_unreachable_backup_folder_still_starts_and_warns():
     with tempfile.TemporaryDirectory() as t:
         missing = Path(t) / 'not-mounted-yet' / 'backup'
         with _stubbed(t) as rec:
-            text = _start(_master(missing), no_backup=False)
+            text = _start(_master(missing), with_backup=None)
             assert _up_uses_backup(rec), 'sidecars still start; they wait for the folder'
             assert 'WARNING' in text.upper() and str(missing) in text, text
 

@@ -13,7 +13,7 @@ hands each service just its slice, and never runs anything as root.
 ./deploy.py create-config      # write app.config.toml interactively
 ./deploy.py start dev          # in-process dev server (no container)
 ./deploy.py start test --data-mode <mode>   # throwaway test container (see below)
-./deploy.py start prod [--no-backup]       # build + run prod (+ backups when a backup_dir is set)
+./deploy.py start prod [--with-backup=no]  # build + run prod (+ backups when a backup_dir is set)
 ./deploy.py stop test | prod   # stop the container; the data volume PERSISTS (never destroyed)
 ./deploy.py restore [--as-of WHEN]          # seed a fresh prod host from a backup
 ./deploy.py backups            # list restore points (read-only)
@@ -117,7 +117,7 @@ shared group that co-owns the data + backups. `deploy.py` runs the stack as *you
 ```sh
 ./deploy.py restore                 # ONLY when seeding a fresh/wiped host from a backup — lay data down first
 ./deploy.py prod                    # build (if needed) + run the app
-./deploy.py prod --no-backup        # this start only: skip the backup sidecars
+./deploy.py prod --with-backup=no    # this start only: skip the backup sidecars
 ./deploy.py backups                 # list restore points: daily snapshots (newest first) + the live replica
 ./deploy.py restore --as-of 7d      # seed from the daily snapshot of 7 days ago (or --as-of YYYY-MM-DD)
 ./deploy.py stop prod
@@ -139,7 +139,7 @@ before the app starts, so later restarts leave the admin alone.
 
 Backups are **on by default whenever `[backup].backup_dir` is set** — every `start prod` runs the
 sidecars: litestream (continuous DB replica → `<backup_dir>/db`), lsyncd (file mirror →
-`<backup_dir>/files`) and a daily DB snapshot (`<backup_dir>/snapshots`). `--no-backup` skips them for
+`<backup_dir>/files`) and a daily DB snapshot (`<backup_dir>/snapshots`). `--with-backup=no` skips them for
 one start. No `backup_dir` is fine too: prod starts and says loudly that backups are OFF; data still
 persists in the `leaf-data` Docker volume. Only **one** host should back up to a given `backup_dir`.
 

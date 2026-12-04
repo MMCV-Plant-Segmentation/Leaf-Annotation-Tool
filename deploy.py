@@ -22,7 +22,7 @@ never via env, which leaks through `docker inspect`). `stop prod` removes the sa
   ./deploy.py migrate-config                   # upgrade a legacy/flat config to the current schema
   ./deploy.py start dev                        # in-process dev server (no container)
   ./deploy.py start prod                       # build + run prod (+ backups, if [backup].backup_dir is set)
-  ./deploy.py start prod --no-backup           # ...without the backup sidecars, for this start only
+  ./deploy.py start prod --with-backup=no      # ...without the backup sidecars, for this start only
   ./deploy.py start prod --admin-password '…'  # set the admin password (creates on a fresh DB; overwrites otherwise)
   ./deploy.py start test --data-mode keep      # resume: reuse whatever's already in the test volume (SAFE default)
   ./deploy.py start test --data-mode reset --admin-password '…'  # WIPE to a fresh volume + seed the admin
@@ -263,15 +263,18 @@ def _apply_admin_password(penv, compose_files, admin_password):
             f"See the output above; nothing with the password was written to disk.")
 
 
-def start_prod(master, no_backup, branch, admin_password=None):
+def start_prod(master, with_backup, branch, admin_password=None):
     """Build image + write the resolved app config to the stable saved-config file + compose up.
     The container reads its config from the mounted /run/secrets/app-config, not from env.
     The saved file outlives a reboot so `restart: unless-stopped` can bring prod back.
 
     Backups are ON whenever [backup].backup_dir is set (deploy_lib.backup_plan), unless
-    --no-backup. A configured folder that isn't reachable right now never blocks prod: the
+    --with-backup=no. A configured folder that isn't reachable right now never blocks prod: the
     sidecars still start, wait for the folder's marker and resume by themselves."""
-    with_backup, plan_msg = deploy_lib.backup_plan(master, no_backup)
+    try:
+        with_backup, plan_msg = deploy_lib.backup_plan(master, with_backup)
+    except ValueError as e:
+        die(str(e))
     print(f"deploy.py: {plan_msg}", file=sys.stdout if with_backup else sys.stderr)
     resolved = deploy_lib.resolve(master, "prod")
     resolved_app = resolved["app"]
@@ -673,7 +676,7 @@ def _post_create_next_steps(kind, backup, admin_flag):
     if kind == "prod":
         print("\nNext (prod):  ./deploy.py start prod --admin-password '…'   (first boot seeds the admin)")
         if backup:
-            print(f"              backups are ON by default → {backup}  (skip them once with --no-backup;")
+            print(f"              backups are ON by default → {backup}  (skip them once with --with-backup=no;")
             print("              list restore points with ./deploy.py backups)")
         else:
             print("              backups are OFF (no backup_dir) — re-run create-config to set one.")
@@ -717,15 +720,6 @@ def migrate_config():
               "  ./deploy.py start test --data-mode reset --admin-password '…'   (or ./deploy.py start prod --admin-password '…')")
 
 
-class _RemovedWithBackup(argparse.Action):
-    """`--with-backup` is gone (backups are on by default now). Fail loudly rather than accept a
-    flag that silently does nothing."""
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        parser.error("--with-backup was removed: backups are now ON by default whenever "
-                     "[backup].backup_dir is set. Drop the flag; use --no-backup to skip them for one start.")
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -742,10 +736,10 @@ def main():
 
     # Per-target argument sets — shared by `start <target>` and the deprecated top-level aliases.
     def _add_prod_args(p):
-        p.add_argument("--no-backup", action="store_true",
-                       help="don't run the backup sidecars this start (backups are ON by default "
-                            "whenever [backup].backup_dir is set)")
-        p.add_argument("--with-backup", nargs=0, action=_RemovedWithBackup, help=argparse.SUPPRESS)
+        p.add_argument("--with-backup", nargs="?", const="yes", default=None, choices=["yes", "no"],
+                       metavar="yes|no",
+                       help="run the backup sidecars (default: yes whenever [backup].backup_dir is set); "
+                            "--with-backup=no skips them for this start")
         p.add_argument("--admin-password", default=None, help=admin_help)
         p.add_argument("--branch", default=None,
                        help="git ref to build the image from (via a throwaway worktree), instead of "
@@ -809,7 +803,7 @@ def main():
     master = load_master()
     cmd, target = a.cmd, getattr(a, "target", None)
     if cmd == "start" and target == "prod":
-        start_prod(master, a.no_backup, a.branch, a.admin_password)
+        start_prod(master, {None: None, "yes": True, "no": False}[a.with_backup], a.branch, a.admin_password)
     elif cmd == "start" and target == "dev":
         rc = start_dev(master, a.admin_password)
         raise SystemExit(rc or 0)

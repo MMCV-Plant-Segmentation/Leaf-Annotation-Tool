@@ -5,7 +5,7 @@
 # merged in, a first-time user with no backup folder configured would get a hard error just from
 # `up`. Keeping these services in a separate file means Compose never even looks at them unless
 # this file is explicitly included. ./deploy.py includes it on every `start prod` once
-# [backup].backup_dir is set (opt out for one start with --no-backup).
+# [backup].backup_dir is set (opt out for one start with --with-backup=no).
 #
 # ALWAYS composed together with the base file, never alone (these services share `leaf-data` with
 # the app, declared in compose.yaml):

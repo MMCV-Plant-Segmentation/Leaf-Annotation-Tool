@@ -386,17 +386,22 @@ def backup_dir_of(master: dict[str, Any]) -> str | None:
     return (master.get('backup') or {}).get('backup_dir') or None
 
 
-def backup_plan(master: dict[str, Any], no_backup: bool) -> tuple[bool, str]:
-    """(enabled, message) for `start prod`: ON whenever [backup].backup_dir is set, unless
-    --no-backup opts this start out. No folder is never an error — just a loud OFF."""
+def backup_plan(master: dict[str, Any], with_backup: bool | None) -> tuple[bool, str]:
+    """(enabled, message) for `start prod --with-backup[=yes|no]`. `with_backup` is None when the
+    flag is absent: then backups are ON whenever [backup].backup_dir is set, and a missing folder is
+    never an error (just a loud OFF). False (=no) opts this start out. True (bare / =yes) with no
+    backup_dir raises ValueError: an explicit request with nothing to back up to must not be ignored."""
     backup_dir = backup_dir_of(master)
     if not backup_dir:
+        if with_backup:
+            raise ValueError('--with-backup was given but app.config.toml has no [backup].backup_dir '
+                             '(set one with ./deploy.py create-config).')
         return False, ('backups are OFF — no [backup].backup_dir in app.config.toml '
                        '(set one with ./deploy.py create-config to turn them on).')
-    if no_backup:
-        return False, (f'backups are OFF for this start (--no-backup) — {backup_dir} is configured '
-                       f'but its sidecars will not run.')
-    return True, f'backups are ON → {backup_dir}  (opt out for one start with --no-backup)'
+    if with_backup is False:
+        return False, (f'backups are OFF for this start (--with-backup=no) — {backup_dir} is '
+                       f'configured but its sidecars will not run.')
+    return True, f'backups are ON → {backup_dir}  (opt out for one start with --with-backup=no)'
 
 
 def backup_bind(backup_dir: str | Path, ismount=os.path.ismount) -> tuple[Path, str]:

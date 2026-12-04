@@ -157,7 +157,7 @@ def test_start_prod_mounts_the_saved_config_not_tmp():
         saved = _stub_deploy(rec)
         try:
             master = _master(project='leaf-ut')
-            deploy.start_prod(master, no_backup=True, branch=None)
+            deploy.start_prod(master, with_backup=False, branch=None)
             expected = d.saved_config_path(master, dict(os.environ))
             ups = [(c, e) for c, e in rec.calls if c[:2] == ['docker', 'compose'] and 'up' in c]
             assert ups, f'no compose up issued: {rec.calls}'
