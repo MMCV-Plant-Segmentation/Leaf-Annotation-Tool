@@ -1,10 +1,11 @@
-# compose.backup.yaml — the opt-in backup/restore sidecars (litestream, lsyncd, backup-status,
+# compose.backup.yaml — the backup/restore sidecars (litestream, lsyncd, snapshots, backup-status,
 # restore). Split OUT of compose.yaml so a plain `docker compose -f compose.yaml up` (no backup)
-# never parses these services: Compose interpolates ${BACKUP_DIR:?...} for EVERY service at parse
-# time, even ones a `profiles:` filter would otherwise exclude — so as long as this file was
-# merged in, a first-time user with no BACKUP_DIR configured would get a hard error just from
-# `up`, even without asking for backup. Keeping these services in a separate file means Compose
-# never even looks at them unless this file is explicitly included.
+# never parses these services: Compose interpolates ${BACKUP_MOUNT:?...} for EVERY service at
+# parse time, even ones a `profiles:` filter would otherwise exclude — so as long as this file was
+# merged in, a first-time user with no backup folder configured would get a hard error just from
+# `up`. Keeping these services in a separate file means Compose never even looks at them unless
+# this file is explicitly included. ./deploy.py includes it on every `start prod` once
+# [backup].backup_dir is set (opt out for one start with --no-backup).
 #
 # ALWAYS composed together with the base file, never alone (these services share `leaf-data` with
 # the app, declared in compose.yaml):
@@ -12,40 +13,75 @@
 #   docker compose -f compose.yaml -f compose.backup.yaml run --rm restore   # one-shot restore
 #   docker compose -f compose.yaml -f compose.backup.yaml down --remove-orphans
 #
-# litestream/lsyncd/backup-status now run unconditionally once this file is included (no
-# `profiles:` gate needed — file-inclusion IS the gate). `restore` keeps its own `profiles:
-# ["restore"]` so it's never started by a plain `up` even when this file is merged in for
-# `--with-backup`; `docker compose run --rm restore` still works because Compose implicitly
-# activates the profile(s) required by a service named explicitly on the command line.
+# Reboot-proof by construction (a missing bind source makes Docker refuse to start a container
+# and never retry — the bug prod's saved config already fixed):
+#   - No ./ops/ mounts: the sidecar configs are baked into their images, so the checkout's
+#     location can't break a boot.
+#   - The backup folder is NOT the bind source. deploy.py binds BACKUP_MOUNT — the nearest
+#     existing mount point above it (deploy_lib.backup_bind) — with rslave propagation, and the
+#     folder is BACKUP_SUBDIR inside it. A network mount that comes up after Docker still
+#     appears inside the running containers.
+#   - Each sidecar waits ("waiting for backup folder") until <folder>/.leaf-backup exists, and
+#     goes back to waiting if it disappears (ops/wait-for-backup.sh; snapshots.py does the same).
+#
+# `restore` keeps its own `profiles: ["restore"]` so a plain `up` never starts it;
+# `docker compose run --rm restore` still works because Compose implicitly activates the
+# profile(s) required by a service named explicitly on the command line.
+
+x-backup-root: &backup-root
+  type: bind
+  source: ${BACKUP_MOUNT:?BACKUP_MOUNT must be set — use ./deploy.py, not raw `docker compose`}
+  target: /backup-root
+  bind:
+    propagation: rslave
+
+x-backup-env: &backup-env
+  LEAF_BACKUP: /backup-root/${BACKUP_SUBDIR:-.}
+
 services:
   litestream:
-    image: litestream/litestream:0.3.13
+    image: leaf-litestream:latest       # Dockerfile.litestream: litestream + baked ops/litestream.yml
     user: "${PUID:-0}:${PGID:-0}"      # write backups as the operator, not root
-    command: ["replicate", "-config", "/etc/litestream.yml"]
+    environment: *backup-env
     # :9090 serves litestream's own Prometheus metrics (ops/litestream.yml's `addr`) — scraped
     # by backup-status below, over the compose network only. Not published to the host.
     expose: ["9090"]
     volumes:
       - leaf-data:/data
-      - ./ops/litestream.yml:/etc/litestream.yml:ro
-      - ${BACKUP_DIR:?BACKUP_DIR must be set to use the backup/restore profiles}/db:/backup/db
+      - *backup-root
     restart: unless-stopped
 
   lsyncd:
-    image: leaf-lsyncd:latest
+    image: leaf-lsyncd:latest           # Dockerfile.lsyncd: lsyncd + baked ops/lsyncd.conf.lua
     user: "${PUID:-0}:${PGID:-0}"      # mirror files as the operator, not root
+    environment: *backup-env
     volumes:
       - leaf-data:/data:ro
-      - ./ops/lsyncd.conf.lua:/etc/lsyncd.conf.lua:ro
-      - ${BACKUP_DIR:?BACKUP_DIR must be set to use the backup/restore profiles}/files:/backup/files
+      - *backup-root
       # Shares ONLY lsyncd's own status file (not the backup data) with backup-status.
       - lsyncd-status:/var/run/lsyncd
     restart: unless-stopped
 
-  # Tiny stdlib HTTP status sidecar: parses litestream's metrics + lsyncd's status file (never
-  # the backup data itself) and serves GET /status for the main app to proxy. Keeps the app
-  # fully decoupled from backup — see docs/plans/Plan — Admin sync-status panel.md (DECISION:
-  # sidecar, 2026-07-01). No ${BACKUP_DIR} mount here either.
+  # Daily DB snapshots + the exponential retention ladder (ops/snapshots.py). Reads the live DB
+  # only through SQLite (rw mount: WAL readers need the -shm), writes <folder>/snapshots/.
+  snapshots:
+    image: leaf-snapshots:latest
+    user: "${PUID:-0}:${PGID:-0}"
+    environment:
+      <<: *backup-env
+      SNAPSHOT_DB: /data/app.db
+      SNAPSHOT_STATUS_FILE: /var/run/leaf-snapshots/status.json
+    volumes:
+      - leaf-data:/data
+      - *backup-root
+      # Shares ONLY the snapshot sidecar's tiny status file with backup-status.
+      - snapshot-status:/var/run/leaf-snapshots
+    restart: unless-stopped
+
+  # Tiny stdlib HTTP status sidecar: parses litestream's metrics + lsyncd's and the snapshot
+  # sidecar's status files (never the backup data itself) and serves GET /status for the main app
+  # to proxy. Keeps the app fully decoupled from backup — see docs/plans/Plan — Admin sync-status
+  # panel.md (DECISION: sidecar, 2026-07-01). No backup-folder mount here either.
   backup-status:
     image: leaf-backup-status:latest
     build:
@@ -54,30 +90,31 @@ services:
     environment:
       LITESTREAM_METRICS_URL: http://litestream:9090/metrics
       LSYNCD_STATUS_FILE: /var/run/lsyncd/status
+      SNAPSHOT_STATUS_FILE: /var/run/leaf-snapshots/status.json
       PORT: "8098"
     volumes:
       - lsyncd-status:/var/run/lsyncd:ro
+      - snapshot-status:/var/run/leaf-snapshots:ro
     restart: unless-stopped
 
   # Explicit, one-shot restore for a fresh/wiped deployment — run BEFORE `up`:
-  #   docker compose -f compose.yaml -f compose.backup.yaml run --rm restore
-  # Restores the DB from the litestream replica (skips if a DB already exists) and copies
-  # the file backup back wholesale (all-or-nothing), then exits. Fully decoupled from the app.
+  #   ./deploy.py restore [--as-of WHEN]
+  # ops/restore.sh: DB ← litestream replica (or the daily snapshot named by LEAF_SNAPSHOT), never
+  # over an existing DB; files ← lsyncd mirror. Fails clearly if the folder isn't there.
   restore:
-    image: litestream/litestream:0.3.13
+    image: leaf-litestream:latest
     profiles: ["restore"]   # never started by a plain `up`, even with this file merged in
     user: "${PUID:-0}:${PGID:-0}"      # restore into the volume as the operator, not root
-    entrypoint: ["/bin/sh", "-c"]
-    # busybox `cp -an /src/.` is unreliable (no -n; mishandles /.) and `tar xk` aborts on the
-    # first conflict — so a plain tar pipe. Restore targets a fresh volume; the file mirror
-    # excludes app.db*, so this only lays down images/jsons/manifest and never touches the DB
-    # litestream just restored. DB ← litestream replica; files ← lsyncd mirror.
-    command: ["litestream restore -if-db-not-exists -config /etc/litestream.yml /data/app.db && (cd /backup/files && tar cf - . | tar xf - -C /data) && echo '[restore] done'"]
+    environment: *backup-env
+    entrypoint: ["/bin/sh", "/usr/local/bin/restore.sh"]   # takes no args
     volumes:
       - leaf-data:/data
-      - ./ops/litestream.yml:/etc/litestream.yml:ro
-      - ${BACKUP_DIR:?BACKUP_DIR must be set to use the backup/restore profiles}/db:/backup/db:ro
-      - ${BACKUP_DIR:?BACKUP_DIR must be set to use the backup/restore profiles}/files:/backup/files:ro
+      - type: bind
+        source: ${BACKUP_MOUNT:?BACKUP_MOUNT must be set — use ./deploy.py, not raw `docker compose`}
+        target: /backup-root
+        read_only: true
+        bind:
+          propagation: rslave
 
 volumes:
   leaf-data:
@@ -85,4 +122,6 @@ volumes:
     # is loaded — same named volume, not a second one.
   lsyncd-status:
     # Tiny shared volume: ONLY lsyncd's self-reported status file, read-only on the
-    # backup-status side. Never the backup data (${BACKUP_DIR}/files) itself.
+    # backup-status side. Never the backup data itself.
+  snapshot-status:
+    # Same pattern: ONLY the snapshot sidecar's status.json (last snapshot / count / last error).

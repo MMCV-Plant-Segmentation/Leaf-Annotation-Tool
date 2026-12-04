@@ -13,9 +13,10 @@ hands each service just its slice, and never runs anything as root.
 ./deploy.py create-config      # write app.config.toml interactively
 ./deploy.py start dev          # in-process dev server (no container)
 ./deploy.py start test --data-mode <mode>   # throwaway test container (see below)
-./deploy.py start prod [--with-backup]      # build + run prod containers
+./deploy.py start prod [--no-backup]       # build + run prod (+ backups when a backup_dir is set)
 ./deploy.py stop test | prod   # stop the container; the data volume PERSISTS (never destroyed)
-./deploy.py restore            # seed a fresh prod host from a backup
+./deploy.py restore [--as-of WHEN]          # seed a fresh prod host from a backup
+./deploy.py backups            # list restore points (read-only)
 # (`./deploy.py dev|prod` still work as deprecated aliases for `start dev|prod`)
 ```
 
@@ -116,7 +117,9 @@ shared group that co-owns the data + backups. `deploy.py` runs the stack as *you
 ```sh
 ./deploy.py restore                 # ONLY when seeding a fresh/wiped host from a backup — lay data down first
 ./deploy.py prod                    # build (if needed) + run the app
-./deploy.py prod --with-backup      # + the litestream/lsyncd backup sidecars (needs [backup].backup_dir)
+./deploy.py prod --no-backup        # this start only: skip the backup sidecars
+./deploy.py backups                 # list restore points: daily snapshots (newest first) + the live replica
+./deploy.py restore --as-of 7d      # seed from the daily snapshot of 7 days ago (or --as-of YYYY-MM-DD)
 ./deploy.py stop prod
 ```
 
@@ -132,8 +135,23 @@ config is saved at `~/.local/state/leaf-annotation/<compose project>/prod/app-co
 it. It never holds the admin password — `--admin-password` is applied once, by a one-off container,
 before the app starts, so later restarts leave the admin alone.
 
-> Backup is opt-in (`--with-backup`); without it the app runs alone and data still persists in the
-> `leaf-data` Docker volume. Only **one** host should back up to a given `backup_dir`.
+### Backups
+
+Backups are **on by default whenever `[backup].backup_dir` is set** — every `start prod` runs the
+sidecars: litestream (continuous DB replica → `<backup_dir>/db`), lsyncd (file mirror →
+`<backup_dir>/files`) and a daily DB snapshot (`<backup_dir>/snapshots`). `--no-backup` skips them for
+one start. No `backup_dir` is fine too: prod starts and says loudly that backups are OFF; data still
+persists in the `leaf-data` Docker volume. Only **one** host should back up to a given `backup_dir`.
+
+A backup folder that isn't reachable yet (e.g. a network mount that comes up after boot) never stops
+prod: `start prod` warns, and the sidecars wait until `<backup_dir>/.leaf-backup` (a marker
+`start prod` writes once the folder is reachable) appears, then resume by themselves.
+
+Snapshots follow an exponential ladder with no cap: everything from the last day, plus the oldest
+snapshot aged 1, 2–3, 4–7, 8–15, … days, so a year of dailies keeps about ten. Restore one with
+`./deploy.py restore --as-of <YYYY-MM-DD | Nd>` (or `start test --data-mode restore --as-of …`): it
+picks the newest snapshot on or before that date; without `--as-of` you get the latest replica.
+Neither ever overwrites an existing DB. The admin panel's sync-status card shows the last snapshot.
 
 ---
 

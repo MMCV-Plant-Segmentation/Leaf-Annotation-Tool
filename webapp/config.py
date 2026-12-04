@@ -62,8 +62,8 @@ class AppConfig:
                     sourced from the config file (see deploy_lib.resolve), so it can't silently
                     clobber a restored admin; you only ever change the admin by passing the flag.
     backup_dir      Host backup root. deploy.py uses it for real — the litestream/lsyncd
-                    sidecars (start prod --with-backup) and --data-mode restore both read it
-                    (as BACKUP_DIR); the webapp only DISPLAYS it in the admin settings panel
+                    sidecars (on for every `start prod` once set) and --data-mode restore both read it
+                    (host-side); the webapp only DISPLAYS it in the admin settings panel
                     (read-only there). None/'' means "not configured" for this instance.
     backup_status_url
                     URL of the `backup-status` sidecar polled by GET /api/sync-status.

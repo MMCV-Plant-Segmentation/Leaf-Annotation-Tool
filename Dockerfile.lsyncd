@@ -1,4 +1,7 @@
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends lsyncd rsync && rm -rf /var/lib/apt/lists/*
-ENTRYPOINT ["lsyncd"]
+# Config + wait wrapper baked in (nothing mounted from the checkout).
+COPY ops/lsyncd.conf.lua /etc/lsyncd.conf.lua
+COPY ops/wait-for-backup.sh /usr/local/bin/
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/wait-for-backup.sh", "lsyncd"]
 CMD ["/etc/lsyncd.conf.lua"]

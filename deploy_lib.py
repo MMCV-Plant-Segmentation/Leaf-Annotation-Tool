@@ -374,6 +374,92 @@ def network_fs_type(path: Path, mounts_file: Path = Path('/proc/mounts')) -> str
     return None
 
 
+# ── Backups (on by default once a folder is configured; never required) ──────
+
+# The file deploy.py writes into a ready backup folder. The sidecars only write once it exists:
+# an unmounted mount point is an empty dir on the WRONG disk, and must never fill up with backups.
+# (Same name as ops/snapshots.py's MARKER and ops/wait-for-backup.sh's.)
+BACKUP_MARKER = '.leaf-backup'
+
+
+def backup_dir_of(master: dict[str, Any]) -> str | None:
+    return (master.get('backup') or {}).get('backup_dir') or None
+
+
+def backup_plan(master: dict[str, Any], no_backup: bool) -> tuple[bool, str]:
+    """(enabled, message) for `start prod`: ON whenever [backup].backup_dir is set, unless
+    --no-backup opts this start out. No folder is never an error — just a loud OFF."""
+    backup_dir = backup_dir_of(master)
+    if not backup_dir:
+        return False, ('backups are OFF — no [backup].backup_dir in app.config.toml '
+                       '(set one with ./deploy.py create-config to turn them on).')
+    if no_backup:
+        return False, (f'backups are OFF for this start (--no-backup) — {backup_dir} is configured '
+                       f'but its sidecars will not run.')
+    return True, f'backups are ON → {backup_dir}  (opt out for one start with --no-backup)'
+
+
+def backup_bind(backup_dir: str | Path, ismount=os.path.ismount) -> tuple[Path, str]:
+    """(host bind source, path of backup_dir relative to it) for the backup sidecars.
+
+    Never bind backup_dir itself when it could vanish: a missing bind source makes Docker refuse
+    to start the container after a reboot, and it never retries. So bind the nearest existing
+    ancestor that is a mount point (not `/`) — or, with none, the nearest existing ancestor — with
+    rslave propagation, so a network mount that appears later shows up inside the container."""
+    p = Path(os.path.abspath(backup_dir))
+    existing = p
+    while not existing.exists() and existing != existing.parent:
+        existing = existing.parent
+    source = existing
+    probe = existing
+    while probe != probe.parent:
+        if ismount(probe):
+            source = probe
+            break
+        probe = probe.parent
+    return source, str(p.relative_to(source))
+
+
+def _fstab_mount_points(fstab: Path = Path('/etc/fstab')) -> set[Path]:
+    try:
+        lines = Path(fstab).read_text().splitlines()
+    except OSError:
+        return set()
+    out = set()
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 2 and not parts[0].startswith('#') and parts[1].startswith('/'):
+            out.add(Path(parts[1].replace('\\040', ' ')))
+    return out
+
+
+def prepare_backup_dir(backup_dir: str | Path, fstab: Path = Path('/etc/fstab'),
+                       ismount=os.path.ismount) -> tuple[bool, str]:
+    """Make backup_dir + its marker, but ONLY when backup_dir's parent already exists and no
+    fstab mount point on the way is currently unmounted — so this never writes into an empty,
+    unmounted mount point. Returns (ready, warning-or-''). Not ready is not fatal: the sidecars
+    wait for the marker and resume by themselves."""
+    p = Path(os.path.abspath(backup_dir))
+    later = ('prod starts anyway; the backup sidecars wait and resume by themselves once '
+             f'{p / BACKUP_MARKER} appears (a folder never set up before needs one more '
+             '`./deploy.py start prod` once it is reachable).')
+    fstab_points = _fstab_mount_points(fstab)
+    for q in (p, *p.parents):
+        if q != Path('/') and q in fstab_points and not ismount(q):
+            return False, f'backup folder {p} is not reachable: {q} is not mounted. {later}'
+    if not p.parent.is_dir():
+        return False, f'backup folder {p} is not reachable (its parent does not exist — not mounted yet?). {later}'
+    try:
+        p.mkdir(exist_ok=True)
+        marker = p / BACKUP_MARKER
+        if not marker.exists():
+            marker.write_text('leaf-annotation backup folder: the backup sidecars only write here '
+                              'while this file exists. Do not delete.\n')
+    except OSError as e:
+        return False, f'backup folder {p} is not writable ({e}). {later}'
+    return True, ''
+
+
 # ── Container-side entry (thin wrapper around webapp.run) ─────────────────────
 
 def _load_config_file(path: Path) -> dict[str, Any]:

@@ -157,6 +157,7 @@
   "admin.syncStatus.notConfigured": "Backup not configured",
   "admin.syncStatus.db": "Last DB backup",
   "admin.syncStatus.files": "Last files backup",
+  "admin.syncStatus.snapshot": "Last daily snapshot",
   "admin.syncStatus.backupDir": "Backup directory",
   "admin.syncStatus.backupDirUnset": "(not set)",
   "admin.syncStatus.unknown": "unknown",

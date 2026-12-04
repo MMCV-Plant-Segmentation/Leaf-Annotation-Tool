@@ -1,5 +1,5 @@
 """Admin sync-status proxy: fetch_sync_status() asks the `backup-status` sidecar
-(compose `--profile backup`) for litestream/lsyncd freshness, over the compose
+(compose.backup.yaml) for litestream/lsyncd/daily-snapshot freshness, over the compose
 network only. The main app never mounts BACKUP_DIR and never depends on backup to
 run — see docs/plans/Plan — Admin sync-status panel.md (DECISION: build the status
 sidecar, 2026-07-01).

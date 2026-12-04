@@ -1,0 +1,8 @@
+# litestream with its config + entrypoints BAKED IN — nothing mounted from the checkout, so the
+# checkout's location can't break a boot. Used by the `litestream` sidecar (via the
+# wait-for-backup wrapper) and by the one-shot restores (ops/restore.sh).
+FROM litestream/litestream:0.3.13
+COPY ops/litestream.yml /etc/litestream.yml
+COPY ops/wait-for-backup.sh ops/restore.sh /usr/local/bin/
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/wait-for-backup.sh", "litestream"]
+CMD ["replicate", "-config", "/etc/litestream.yml"]

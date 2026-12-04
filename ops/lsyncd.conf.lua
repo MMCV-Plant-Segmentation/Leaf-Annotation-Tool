@@ -1,7 +1,10 @@
 -- lsyncd config: one-way additive mirror of leaf-annotation files to the backup volume.
--- Runs inside a Docker container: source=/data (leaf-data volume), target=/backup/files.
+-- Runs inside a Docker container: source=/data (leaf-data volume), target=$LEAF_BACKUP/files
+-- (the backup folder inside the container — set by compose.backup.yaml). Baked into leaf-lsyncd.
 -- app.db is excluded (replicated by litestream); only images/, jsons/, manifest.json.
 -- no-delete: a local mishap cannot wipe the backup.
+
+local backup = os.getenv("LEAF_BACKUP") or "/backup"
 
 settings {
     -- /var/log is root-owned; lsyncd now runs as PUID:PGID (non-root, per the no-sudo
@@ -22,7 +25,7 @@ settings {
 sync {
     default.rsync,
     source = "/data/",
-    target = "/backup/files/",
+    target = backup .. "/files/",
     -- lsyncd's `delete` defaults to TRUE — it mirrors source deletions onto the target. We MUST
     -- force it false so a local deletion / mishap can never wipe the backup. NOTE: `delete` is a
     -- SYNC-level option, not an rsync-table key (putting it under `rsync` errors at startup with

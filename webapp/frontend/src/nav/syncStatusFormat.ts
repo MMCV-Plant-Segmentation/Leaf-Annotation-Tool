@@ -21,6 +21,18 @@ export function classifyAge(ageSec: number | null): Freshness {
   return 'red';
 }
 
+// Daily snapshots run once a day, so "fresh" is measured in days, not minutes: green while
+// today's (or yesterday's, plus slack) exists, amber after one missed day, red beyond that.
+const SNAPSHOT_GREEN_MAX_SEC = 26 * 60 * 60;
+const SNAPSHOT_AMBER_MAX_SEC = 50 * 60 * 60;
+
+export function classifySnapshotAge(ageSec: number | null): Freshness {
+  if (ageSec === null) return 'red';
+  if (ageSec < SNAPSHOT_GREEN_MAX_SEC) return 'green';
+  if (ageSec < SNAPSHOT_AMBER_MAX_SEC) return 'amber';
+  return 'red';
+}
+
 /** Human-readable "X ago" string, or the "unknown" catalog string when ageSec is null. */
 export function formatAgo(ageSec: number | null): string {
   if (ageSec === null) return t('admin.syncStatus.unknown');
