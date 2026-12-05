@@ -1441,6 +1441,11 @@ def get_batch(batch_id: str):
     annotator = request.args.get('annotator')
     con = _db.get_db()
     try:
+        # t179: ONE read snapshot for the whole response. This is many separate SELECTs
+        # (annotations, then each one's strokes); outside a transaction each sees whatever is
+        # committed at that instant, so an edit committing between them tore the read (a mask
+        # with no strokes). Read-only — close_db's rollback just ends it.
+        con.execute('BEGIN')
         batch = con.execute('SELECT * FROM batch WHERE id = ?', (batch_id,)).fetchone()
         if not batch:
             return jsonify({'error': 'not found'}), 404
