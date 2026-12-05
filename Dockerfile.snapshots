@@ -1,0 +1,7 @@
+# Daily DB snapshot sidecar: stdlib-only ops/snapshots.py (sqlite3 backup API + the exponential
+# retention ladder), no pip install. It waits for the backup folder's marker itself.
+FROM python:3.12-alpine
+WORKDIR /app
+COPY ops/snapshots.py /app/snapshots.py
+ENV PYTHONUNBUFFERED=1
+ENTRYPOINT ["python3", "/app/snapshots.py", "run"]

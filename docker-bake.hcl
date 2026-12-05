@@ -19,11 +19,17 @@ variable "BUILD_TIME" {
 }
 
 group "default" {
-  targets = ["app", "lsyncd"]
+  targets = ["app", "backup"]
 }
 
 group "all" {
-  targets = ["app", "lsyncd", "test"]
+  targets = ["app", "backup", "test"]
+}
+
+# The backup sidecars' images (configs baked in — compose.backup.yaml mounts nothing from ./ops).
+# deploy.py builds these on every `start prod` with backups on.
+group "backup" {
+  targets = ["litestream", "lsyncd", "snapshots", "backup-status"]
 }
 
 target "frontend" {
@@ -50,6 +56,24 @@ target "lsyncd" {
   context    = "."
   dockerfile = "Dockerfile.lsyncd"
   tags       = ["leaf-lsyncd:latest"]
+}
+
+target "litestream" {
+  context    = "."
+  dockerfile = "Dockerfile.litestream"
+  tags       = ["leaf-litestream:latest"]
+}
+
+target "snapshots" {
+  context    = "."
+  dockerfile = "Dockerfile.snapshots"
+  tags       = ["leaf-snapshots:latest"]
+}
+
+target "backup-status" {
+  context    = "."
+  dockerfile = "Dockerfile.backup-status"
+  tags       = ["leaf-backup-status:latest"]
 }
 
 target "test" {

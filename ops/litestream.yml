@@ -4,8 +4,10 @@
 # No new mount: this is a plain HTTP port on the litestream container.
 addr: :9090
 
+# Baked into leaf-litestream (Dockerfile.litestream). LEAF_BACKUP (set by compose.backup.yaml) is
+# the backup folder inside the container; litestream expands env vars in its config.
 dbs:
   - path: /data/app.db
     replicas:
       - type: file
-        path: /backup/db
+        path: ${LEAF_BACKUP}/db

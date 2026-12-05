@@ -41,13 +41,14 @@ services:
     # and by the webServer that Playwright starts internally (uv run leaf-annotation).
     # No volume mounts needed — entirely self-contained.
 
-# Top-level `secrets:` block. deploy.py writes the resolved app-service config to an
-# ephemeral /tmp file (mktemp -d, chmod 0700; the file itself 0600) and sets APP_CONFIG_FILE
+# Top-level `secrets:` block. deploy.py writes the resolved app-service config to a STABLE
+# per-user file under its state dir (0700 dirs, file 0600 — NOT /tmp, which boot wipes: a missing
+# bind source would keep `restart: unless-stopped` from bringing prod back) and sets APP_CONFIG_FILE
 # to its path; Compose reads the file at container-start and mounts it as
 # /run/secrets/app-config (read-only) inside the app container. The container's
 # entrypoint (container_entry.py, deploy-owned) reads it back via
 # deploy_lib.launch_from_config_file and hands off to webapp.run(cfg). Secrets never leave
-# the file; `docker inspect` and `ps` see only APP_CONFIG_FILE (a /tmp path), never the
+# the file; `docker inspect` and `ps` see only APP_CONFIG_FILE (a path), never the
 # resolved values.
 secrets:
   app-config:

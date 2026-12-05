@@ -1,12 +1,14 @@
 import { type Accessor, type Component, createResource, Show } from 'solid-js';
 import { t } from '../i18n/catalog';
 import * as styles from './SyncStatusCard.css';
-import { classifyAge, formatAgo, type Freshness } from './syncStatusFormat';
+import { classifyAge, classifySnapshotAge, formatAgo, type Freshness } from './syncStatusFormat';
 
 type SyncEntry = { lastSyncIso: string; ageSec: number } | null;
+// Daily snapshots (absent when the snapshot sidecar hasn't reported): ageSec null = none yet.
+type SnapshotEntry = { lastSyncIso: string | null; ageSec: number | null; count: number; error: string | null } | null;
 type SyncStatus =
   | { configured: false }
-  | { configured: true; db: SyncEntry; files: SyncEntry; ok: boolean };
+  | { configured: true; db: SyncEntry; files: SyncEntry; ok: boolean; snapshot?: SnapshotEntry };
 
 type Props = { backupDir: Accessor<string> };
 
@@ -46,6 +48,7 @@ const SyncStatusCard: Component<Props> = (props) => {
         {(s) => {
           const dbAge = s().db?.ageSec ?? null;
           const filesAge = s().files?.ageSec ?? null;
+          const snapAge = s().snapshot?.ageSec ?? null;
           return (
             <dl class={styles.grid}>
               <dt>{t('admin.syncStatus.db')}</dt>
@@ -58,6 +61,16 @@ const SyncStatusCard: Component<Props> = (props) => {
               <dd>
                 <span class={PILL_CLASS[classifyAge(filesAge)]} data-testid="sync-status-files">
                   {formatAgo(filesAge)}
+                </span>
+              </dd>
+              <dt>{t('admin.syncStatus.snapshot')}</dt>
+              <dd>
+                <span
+                  class={PILL_CLASS[classifySnapshotAge(snapAge)]}
+                  title={s().snapshot?.error ?? undefined}
+                  data-testid="sync-status-snapshot"
+                >
+                  {formatAgo(snapAge)}
                 </span>
               </dd>
               <dt>{t('admin.syncStatus.backupDir')}</dt>

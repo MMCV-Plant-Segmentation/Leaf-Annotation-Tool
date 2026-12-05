@@ -17,13 +17,20 @@ backup data itself. See docs/plans/Plan — Admin sync-status panel.md, DECISION
                        activity, so its header timestamp is a live "lsyncd is alive as
                        of T" signal.
 
-No `${BACKUP_DIR}` mount anywhere in this file — only the compose network (litestream)
-and the shared status-file volume (lsyncd). Deliberately dependency-light: stdlib only,
+  - Snapshot freshness <- the snapshot sidecar's own status.json (ops/snapshots.py), shared
+                       via the small read-only `snapshot-status` volume: last daily snapshot
+                       time, how many are kept, and the last error (e.g. waiting for the
+                       backup folder). The `snapshot` key is omitted when the file is absent
+                       (sidecar not running).
+
+No backup-folder mount anywhere in this file — only the compose network (litestream)
+and the shared status-file volumes (lsyncd, snapshots). Deliberately dependency-light: stdlib only,
 so the sidecar image needs no `pip install`.
 
 Run standalone: `python3 -m webapp.backup_status`. Env vars:
   LITESTREAM_METRICS_URL   default http://litestream:9090/metrics
   LSYNCD_STATUS_FILE       default /var/run/lsyncd/status
+  SNAPSHOT_STATUS_FILE     default /var/run/leaf-snapshots/status.json
   PORT                     default 8098
 """
 from __future__ import annotations
@@ -39,6 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _LITESTREAM_URL_DEFAULT = 'http://litestream:9090/metrics'
 _LSYNCD_STATUS_DEFAULT = '/var/run/lsyncd/status'
+_SNAPSHOT_STATUS_DEFAULT = '/var/run/leaf-snapshots/status.json'
 _PORT_DEFAULT = 8098
 _FETCH_TIMEOUT_S = 2.0
 
@@ -108,6 +116,25 @@ def parse_lsyncd_status(status_text: str, now: float | None = None) -> dict | No
     return _age_payload(time.mktime(parsed), now)
 
 
+# ── snapshots: the sidecar's own status.json ─────────────────────────────────────
+
+def parse_snapshot_status(status_text: str, now: float | None = None) -> dict | None:
+    """{lastSyncIso, ageSec, count, error} from the snapshot sidecar's status.json; lastSyncIso/
+    ageSec are None before the first snapshot. None if the text isn't a status object."""
+    now = time.time() if now is None else now
+    try:
+        raw = json.loads(status_text)
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    last = raw.get('lastSnapshotEpoch')
+    out = _age_payload(float(last), now) if isinstance(last, (int, float)) else {'lastSyncIso': None, 'ageSec': None}
+    out['count'] = int(raw.get('count') or 0)
+    out['error'] = raw.get('lastError') or None
+    return out
+
+
 # ── fetch helpers (network / filesystem — kept apart from the pure parsers above) ──
 
 def fetch_litestream_metrics(url: str, timeout: float = _FETCH_TIMEOUT_S) -> str | None:
@@ -126,12 +153,21 @@ def read_lsyncd_status(path: str) -> str | None:
         return None
 
 
+def read_snapshot_status(path: str) -> str | None:
+    try:
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
 _litestream_freshness = LitestreamFreshness()
 
 
 def build_status() -> dict:
-    """Assemble the `/status` JSON body: {db, files, ok}. `db`/`files` are None when
-    their source can't be reached/parsed; `ok` is True only when both are present."""
+    """Assemble the `/status` JSON body: {db, files, ok[, snapshot]}. `db`/`files` are None
+    when their source can't be reached/parsed; `ok` is True only when both are present.
+    `snapshot` (daily snapshots) is added only when the snapshot sidecar has reported."""
     litestream_url = os.environ.get('LITESTREAM_METRICS_URL', _LITESTREAM_URL_DEFAULT)
     lsyncd_path = os.environ.get('LSYNCD_STATUS_FILE', _LSYNCD_STATUS_DEFAULT)
 
@@ -141,7 +177,11 @@ def build_status() -> dict:
     status_text = read_lsyncd_status(lsyncd_path)
     files = parse_lsyncd_status(status_text) if status_text is not None else None
 
-    return {'db': db, 'files': files, 'ok': db is not None and files is not None}
+    body = {'db': db, 'files': files, 'ok': db is not None and files is not None}
+    snap_text = read_snapshot_status(os.environ.get('SNAPSHOT_STATUS_FILE', _SNAPSHOT_STATUS_DEFAULT))
+    if snap_text is not None:
+        body['snapshot'] = parse_snapshot_status(snap_text)
+    return body
 
 
 class _Handler(BaseHTTPRequestHandler):
